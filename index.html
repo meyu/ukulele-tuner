@@ -221,6 +221,10 @@
   .download-link:active{transform:scale(.985)}
   .standalone-bar .standalone-note{margin:9px 0 0;font-size:12.5px;color:var(--ink-soft);line-height:1.6}
   .foot-note{text-align:center;font-size:11.5px;color:var(--ink-soft);line-height:1.45;padding:0 6px;margin:0}
+  /* Quiet one-line status for the screen wake lock; empty (and taking
+     no space) until the microphone is on. */
+  .wake-note{text-align:center;font-size:11.5px;color:var(--ink-soft);line-height:1.45;padding:0 6px;margin:0}
+  .wake-note:empty{display:none}
 
   /* Short screens: shrink the dial and rows further so the whole tuner,
      microphone button included, fits one screen height. */
@@ -323,6 +327,7 @@
     </details>
   </div>
   <p class="foot-note">聲音只在這台裝置上判讀，不錄音、不上傳。</p>
+  <p class="wake-note" id="wakeNote" aria-live="polite"></p>
 </main>
 
 <script>
@@ -389,13 +394,15 @@
   var smoothedCents = null;
   var lastPitchAt = 0, inTuneSince = 0, celebratedFor = null;
   var currentTarget = null;     // string object currently shown
+  var wakeLock = null, wakeLockPending = false; // screen wake lock, held only while tuning
 
   /* ---------- dom ---------- */
   function $(id){ return document.getElementById(id); }
   var stageEl=$("stage"), needleEl=$("needle"), bigNoteEl=$("bigNote"), freqLineEl=$("freqLine"),
       instructionEl=$("instruction"), targetLineEl=$("targetLine"), levelFillEl=$("levelFill"),
       micBtn=$("micBtn"), micPill=$("micPill"), micPillText=$("micPillText"),
-      noticeEl=$("notice"), doneBanner=$("doneBanner"), autoBtn=$("autoBtn"), stringsEl=$("strings");
+      noticeEl=$("notice"), doneBanner=$("doneBanner"), autoBtn=$("autoBtn"), stringsEl=$("strings"),
+      wakeNoteEl=$("wakeNote");
 
   var rowEls = {};
   STRINGS.forEach(function(s){
@@ -828,6 +835,65 @@
     }
   }
 
+  /* ---------- screen wake lock ----------
+     Tuning means plucking and turning pegs without touching the screen,
+     so the phone's auto-lock keeps dimming it mid-tuning. Hold a screen
+     wake lock for exactly the time the microphone is on, and release it
+     when tuning stops so the phone goes back to its normal behaviour.
+     The browser also releases the lock by itself when the page goes to
+     the background, so it is re-acquired when the page returns to the
+     foreground with the microphone still on. Unsupported browsers and
+     refused requests never interrupt tuning: they only leave a quiet
+     one-line hint under the page. No hidden-video tricks. */
+  function setWakeNote(text){
+    if (wakeNoteEl && wakeNoteEl.textContent !== text) wakeNoteEl.textContent = text;
+  }
+  function wakeLockSupported(){
+    return !!(navigator.wakeLock && typeof navigator.wakeLock.request === "function");
+  }
+  function acquireWakeLock(){
+    if (!micOn || wakeLock || wakeLockPending) return;
+    if (!wakeLockSupported()){
+      setWakeNote("此瀏覽器不支援保持螢幕亮著，建議把手機的自動鎖定時間調長。");
+      return;
+    }
+    if (document.visibilityState !== "visible") return; // re-acquired on return
+    wakeLockPending = true;
+    navigator.wakeLock.request("screen").then(function(lock){
+      wakeLockPending = false;
+      if (!micOn){ // microphone stopped while the request was in flight
+        try{ lock.release(); }catch(e){}
+        return;
+      }
+      wakeLock = lock;
+      setWakeNote("調音期間螢幕會保持亮著，停止麥克風後恢復自動熄屏。");
+      lock.addEventListener("release", function(){
+        if (wakeLock === lock) wakeLock = null;
+        if (!micOn) setWakeNote("");
+        else if (document.visibilityState === "visible")
+          // Released under us while still tuning (e.g. battery saver):
+          // say so quietly instead of pretending the screen will stay on.
+          setWakeNote("沒能保持螢幕亮著，建議把手機的自動鎖定時間調長。");
+        // Released because the page went to the background: stay quiet,
+        // the lock is re-acquired when the page returns to the foreground.
+      });
+    }).catch(function(){
+      wakeLockPending = false;
+      if (micOn) setWakeNote("沒能保持螢幕亮著，建議把手機的自動鎖定時間調長。");
+    });
+  }
+  function releaseWakeLock(){
+    var lock = wakeLock;
+    wakeLock = null;
+    setWakeNote("");
+    if (lock){
+      try{
+        var released = lock.release();
+        if (released && released.catch) released.catch(function(){});
+      }catch(e){}
+    }
+  }
+
   function startMic(){
     if (starting || micOn) return;
     hideNotice();
@@ -866,6 +932,7 @@
         : targetLineEl.textContent;
       setInstruction("好，我在聽了。一次撥一條弦，撥完等一下，我會告訴你太低、太高還是準了。");
       refreshRows();
+      acquireWakeLock(); // keep the screen on while tuning, hands off the phone
       loop();
     }).catch(function(err){
       starting = false;
@@ -887,6 +954,7 @@
       micStream = null;
     }
     analyser = null; micOn = false;
+    releaseWakeLock(); // tuning stopped: let the screen sleep normally again
     recentFreqs = []; smoothedCents = null; inTuneSince = 0;
     levelFillEl.style.width = "0%";
     stageEl.classList.remove("state-in", "state-out");
@@ -906,7 +974,14 @@
   });
   window.addEventListener("pagehide", function(){ stopReference(); stopMic(true); });
   document.addEventListener("visibilitychange", function(){
-    if (document.hidden && micOn) stopMic(true);
+    // The browser releases the screen wake lock while the page is in the
+    // background. If the microphone is still on when the page returns to
+    // the foreground, take the lock again (and wake the audio context,
+    // which the OS may have suspended) so tuning can just continue.
+    if (document.visibilityState !== "visible" || !micOn) return;
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+    lastPitchAt = performance.now();
+    acquireWakeLock();
   });
 
   // Escape hatch from the embedding frame. Primary path: a real link
@@ -945,6 +1020,8 @@
     foldOctave: foldOctave, nearestString: nearestString, detectPitch: detectPitch,
     IN_TUNE_CENTS: IN_TUNE_CENTS, isEmbedded: isEmbedded,
     micPolicyAllowed: micPolicyAllowed, micErrorMessage: micErrorMessage,
+    wakeLockSupported: wakeLockSupported,
+    isWakeLockHeld: function(){ return !!wakeLock; },
     standaloneHtmlLength: STANDALONE_HTML.length
   };
 })();
